@@ -1,0 +1,422 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Write project files
+        run: |
+          mkdir proj && cd proj
+          mkdir -p "app"
+          cat > "app/build.gradle.kts" <<'__END_OF_FILE__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "app.mibrodial"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "app.mibrodial"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          __END_OF_FILE__
+          mkdir -p "app/src/main"
+          cat > "app/src/main/AndroidManifest.xml" <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
+
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+              <application
+                  android:allowBackup="false"
+                  android:label="Mibro Dial"
+                  android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          __END_OF_FILE__
+          mkdir -p "app/src/main/java/app/mibrodial"
+          cat > "app/src/main/java/app/mibrodial/Btsnoop.kt" <<'__END_OF_FILE__'
+          package app.mibrodial
+
+          import java.io.ByteArrayOutputStream
+
+          /** Разбор btsnoop_hci.log (HCI H4) и вытаскивание кадров 0x88 из ATT-записей/уведомлений. */
+          object Btsnoop {
+              class Rec(val fromPhone: Boolean, val frame: ByteArray)
+              class Info(val handshake: List<ByteArray>, val apply: ByteArray?)
+
+              private class Frag(val cid: Int, val cl: Int, val buf: ByteArrayOutputStream)
+
+              private fun be32(d: ByteArray, o: Int): Int =
+                  ((d[o].toInt() and 0xFF) shl 24) or ((d[o + 1].toInt() and 0xFF) shl 16) or
+                      ((d[o + 2].toInt() and 0xFF) shl 8) or (d[o + 3].toInt() and 0xFF)
+
+              private fun le16(d: ByteArray, o: Int): Int =
+                  (d[o].toInt() and 0xFF) or ((d[o + 1].toInt() and 0xFF) shl 8)
+
+              fun parse(d: ByteArray): List<Rec> {
+                  val out = ArrayList<Rec>()
+                  if (d.size < 16 || String(d, 0, 7, Charsets.US_ASCII) != "btsnoop") return out
+                  var off = 16
+                  val frag = HashMap<Int, Frag>()
+                  while (off + 24 <= d.size) {
+                      val incl = be32(d, off + 4)
+                      val flags = be32(d, off + 8)
+                      off += 24
+                      if (incl < 0 || off + incl > d.size) break
+                      val p = d.copyOfRange(off, off + incl)
+                      off += incl
+                      if (p.size < 5 || p[0].toInt() != 2) continue
+                      val h = le16(p, 1)
+                      val handle = h and 0xFFF
+                      val pb = (h shr 12) and 3
+                      val l = le16(p, 3)
+                      val data = p.copyOfRange(5, minOf(5 + l, p.size))
+                      if (pb == 0 || pb == 2) {
+                          if (data.size < 4) continue
+                          val buf = ByteArrayOutputStream()
+                          buf.write(data, 4, data.size - 4)
+                          frag[handle] = Frag(le16(data, 2), le16(data, 0), buf)
+                      } else {
+                          val f = frag[handle] ?: continue
+                          f.buf.write(data, 0, data.size)
+                      }
+                      val f = frag[handle] ?: continue
+                      val pl = f.buf.toByteArray()
+                      if (f.cid == 4 && f.cl >= 4 && pl.size >= f.cl) {
+                          val op = pl[0].toInt() and 0xFF
+                          if ((op == 0x52 || op == 0x1B) && pl[3] == 0x88.toByte()) {
+                              out.add(Rec((flags and 1) == 0, pl.copyOfRange(3, f.cl)))
+                          }
+                      }
+                  }
+                  return out
+              }
+
+              /** Команды рукопожатия до первой передачи файла + параметры команды 0x11. */
+              fun extract(d: ByteArray): Info {
+                  val recs = parse(d)
+                  val hs = ArrayList<ByteArray>()
+                  var stop = false
+                  var apply: ByteArray? = null
+                  for (r in recs) {
+                      val v = r.frame
+                      if (!r.fromPhone || v.size < 4 || v[1].toInt() != Proto.FRAME_CMD) continue
+                      val cmd = Proto.cmdOf(v)
+                      if (cmd == Proto.CMD_FILE_APPLY && apply == null) apply = v.copyOfRange(4, v.size)
+                      if (cmd == Proto.CMD_FILE_START) stop = true
+                      if (!stop && cmd != Proto.CMD_HISTORY) hs.add(v)
+                  }
+                  return Info(hs, apply)
+              }
+          }
+          __END_OF_FILE__
+          mkdir -p "app/src/main/java/app/mibrodial"
+          cat > "app/src/main/java/app/mibrodial/MainActivity.kt" <<'__END_OF_FILE__'
+          package app.mibrodial
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.bluetooth.BluetoothManager
+          import android.bluetooth.le.ScanCallback
+          import android.bluetooth.le.ScanResult
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.content.pm.PackageManager
+          import android.graphics.Typeface
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          @SuppressLint("MissingPermission")
+          class MainActivity : Activity() {
+              private lateinit var prefs: SharedPreferences
+              private lateinit var logStatus: TextView
+              private lateinit var dialStatus: TextView
+              private lateinit var devStatus: TextView
+              private lateinit var logView: TextView
+              private lateinit var bar: ProgressBar
+
+              private var handshake: List<ByteArray> = emptyList()
+              private var applyPayload: ByteArray? = null
+              private var dial: ByteArray? = null
+              private var devAddr: String? = null
+              private var uploading = false
+              private var pending: (() -> Unit)? = null
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+                  val hs = prefs.getString("hs", "") ?: ""
+                  handshake = if (hs.isEmpty()) emptyList() else hs.split(";").map { it.unhex() }
+                  applyPayload = prefs.getString("apply", null)?.takeIf { it.isNotEmpty() }?.unhex()
+                  devAddr = prefs.getString("addr", null)
+
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+                  fun label(t: String) = TextView(this).apply { text = t; setPadding(0, 0, 0, pad / 2) }
+                  fun button(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
+
+                  root.addView(label("Неофициальный загрузчик циферблатов для часов Mibro. Перед использованием полностью закрой Mibro Fit и выключи Bluetooth-связь часов с ним."))
+
+                  root.addView(button("1. Выбрать btsnoop_hci.log") { pickFile(1) })
+                  logStatus = label(if (handshake.isEmpty()) "лог не выбран" else "рукопожатие сохранено: ${handshake.size} кадров")
+                  root.addView(logStatus)
+
+                  root.addView(button("2. Выбрать файл циферблата") { pickFile(2) })
+                  dialStatus = label("файл не выбран")
+                  root.addView(dialStatus)
+
+                  root.addView(button("3. Найти часы") { scan() })
+                  devStatus = label(devAddr?.let { "часы: $it" } ?: "часы не выбраны")
+                  root.addView(devStatus)
+
+                  root.addView(button("4. Загрузить циферблат") { startUpload() })
+                  bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+                  root.addView(bar)
+                  logView = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 11f }
+                  root.addView(logView)
+
+                  setContentView(ScrollView(this).apply { addView(root) })
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              private fun addLog(s: String) = runOnUiThread { logView.append(s + "\n") }
+
+              private fun setProgress(p: Int) = runOnUiThread { bar.progress = p }
+
+              private fun pickFile(code: Int) {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      type = "*/*"
+                  }
+                  startActivityForResult(i, code)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val uri: Uri = data?.data ?: return
+                  if (resultCode != RESULT_OK) return
+                  Thread {
+                      val bytes = try {
+                          contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                      } catch (e: Exception) { null }
+                      runOnUiThread {
+                          if (bytes == null) { toast("Не удалось прочитать файл"); return@runOnUiThread }
+                          if (requestCode == 1) {
+                              val info = Btsnoop.extract(bytes)
+                              if (info.handshake.isEmpty()) {
+                                  toast("В логе не нашлось команд часов Mibro")
+                              } else {
+                                  handshake = info.handshake
+                                  applyPayload = info.apply
+                                  prefs.edit()
+                                      .putString("hs", info.handshake.joinToString(";") { it.hex() })
+                                      .putString("apply", info.apply?.hex() ?: "")
+                                      .apply()
+                                  logStatus.text = "рукопожатие сохранено: ${info.handshake.size} кадров"
+                              }
+                          } else {
+                              dial = bytes
+                              dialStatus.text = "файл: ${bytes.size} байт, crc16=%04x".format(Proto.crc16(bytes))
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun needPerms(): Array<String> =
+                  if (Build.VERSION.SDK_INT >= 31) arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+                  else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+
+              private fun withPerms(action: () -> Unit) {
+                  if (needPerms().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
+                      action()
+                  } else {
+                      pending = action
+                      requestPermissions(needPerms(), 10)
+                  }
+              }
+
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == 10 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
+                      pending?.invoke()
+                  } else {
+                      toast("Без разрешений Bluetooth приложение не работает")
+                  }
+                  pending = null
+              }
+
+              private fun adapter() = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
+
+              private fun scan() = withPerms scanLabel@{
+                  val ad = adapter()
+                  if (ad == null || !ad.isEnabled) { toast("Включи Bluetooth"); return@scanLabel }
+                  val scanner = ad.bluetoothLeScanner ?: run { toast("Сканер недоступен"); return@scanLabel }
+                  val found = LinkedHashMap<String, Pair<String, Int>>()
+                  val cb = object : ScanCallback() {
+                      override fun onScanResult(callbackType: Int, result: ScanResult) {
+                          val name = result.scanRecord?.deviceName ?: result.device.name ?: "?"
+                          found[result.device.address] = Pair(name, result.rssi)
+                      }
+                  }
+                  scanner.startScan(cb)
+                  devStatus.text = "сканирую 8 секунд…"
+                  Handler(Looper.getMainLooper()).postDelayed({
+                      scanner.stopScan(cb)
+                      showDevices(found)
+                  }, 8000)
+              }
+
+              private fun showDevices(found: Map<String, Pair<String, Int>>) {
+                  if (found.isEmpty()) { devStatus.text = "ничего не найдено"; return }
+                  val list = found.entries.sortedWith(
+                      compareByDescending<Map.Entry<String, Pair<String, Int>>> { it.value.first.contains("mibro", true) }
+                          .thenByDescending { it.value.second }
+                  )
+                  val labels = list.map { "${it.value.first}  (${it.key}, ${it.value.second} dBm)" }.toTypedArray()
+                  AlertDialog.Builder(this)
+                      .setTitle("Выбери часы")
+                      .setItems(labels) { _, i ->
+                          devAddr = list[i].key
+                          prefs.edit().putString("addr", devAddr).apply()
+                          devStatus.text = "часы: ${list[i].value.first} ${list[i].key}"
+                      }
+                      .show()
+                  devStatus.text = devAddr?.let { "часы: $it" } ?: "часы не выбраны"
+              }
+
+              private fun startUpload() {
+                  val d = dial ?: run { toast("Выбери файл циферблата"); return }
+                  val addr = devAddr ?: run { toast("Найди часы"); return }
+                  if (uploading) return
+                  withPerms upload@{
+                      val ad = adapter()
+                      if (ad == null || !ad.isEnabled) { toast("Включи Bluetooth"); return@upload }
+                      val dev = ad.getRemoteDevice(addr)
+                      uploading = true
+                      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                      bar.progress = 0
+                      logView.text = ""
+                      val hs = handshake
+                      val ap = applyPayload
+                      Thread {
+                          val ok = try {
+                              WatchUploader(this, dev, hs, ap, d, { addLog(it) }, { setProgress(it) }).run()
+                          } catch (e: Exception) {
+                              addLog("Ошибка: ${e.message}")
+                              false
+                          }
+                          runOnUiThread {
+                              uploading = false
+                              window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                              addLog(if (ok) "Готово." else "Не удалось.")
+                          }
+                      }.start()
+                  }
+              }
+          }
+          __END_OF_FILE__
+          mkdir -p "app/src/main/java/app/mibrodial"
+          cat > "app/src/main/java/app/mibrodial/Proto.kt" <<'__END_OF_FILE__'
+          package app.mibrodial
+
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+
+          /** Кадры протокола часов Mibro (SiFli), восстановленные из btsnoop-лога. */
+          object Proto {
+              const val CMD_TIME = 0x02
+              const val CMD_FILE_APPLY = 0x11
+              const val CMD_FILE_START = 0x14
+              const val CMD_FILE_START_ACK = 0x15
+              const val CMD_HISTORY = 0x25
+              const val FRAME_CMD = 0x01
+              const val FRAME_DATA = 0x05
+              const val CHUNK = 240
+
+              /** CRC16-CCITT-FALSE: poly 0x1021, init 0xFFFF. */
+              fun crc16(data: ByteArray): Int {
+                  var crc = 0xFFFF
+                  for (b in data) {
+                      crc = crc xor ((b.toInt() and 0xFF) shl 8)
+                      repeat(8) {
+                          crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x1021) and 0xFFFF else (crc shl 1) and 0xFFFF
+                      }
+                  }
+                  return crc
+              }
+
+              private fun le(size: Int): ByteBuffer = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
+
+              fun cmdFrame(cmd: Int, payload: ByteArray = ByteArray(0)): ByteArray {
+                  val bb = le(4 + payload.size)
+                  bb.put(0x88.toByte())
+                  bb.put(FRAME_CMD.toByte())
+                  bb.putShort(cmd.toShort())
+                  bb.put(payload)
+                  return bb.array()
+              }
+
+              fun dataFrame(fid: ByteArray, offset: Int, chunk: ByteArray): ByteArray {
+                  val bb = le(11 + chunk.size)
+                  bb.put(0x88.toByte())
+                  bb.put(FRAME_DATA.toByte())
+                  bb.put(fid)
+                  bb.putInt(offset)
+                  bb.put(chunk.size.toByte())
+                  bb.put(chunk)
+                  
