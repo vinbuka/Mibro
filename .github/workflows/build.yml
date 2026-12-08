@@ -1,4 +1,478 @@
-name: Build APK
+set -e
+R=/home/claude/Cleaner; rm -rf $R; mkdir -p $R/app/src/main/java/app/m12cleaner; cd $R
+
+cat > settings.gradle.kts <<'EOF'
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "M12Cleaner"
+include(":app")
+EOF
+cat > build.gradle.kts <<'EOF'
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+EOF
+cat > gradle.properties <<'EOF'
+org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+android.nonTransitiveRClass=true
+EOF
+cat > app/build.gradle.kts <<'EOF'
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "app.m12cleaner"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "app.m12cleaner"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "0.1"
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+EOF
+cat > app/src/main/AndroidManifest.xml <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+    <application
+        android:allowBackup="false"
+        android:label="Очистка M12"
+        android:requestLegacyExternalStorage="true"
+        android:theme="@android:style/Theme.Material.Light">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+EOF
+
+cat > app/src/main/java/app/m12cleaner/MainActivity.kt <<'EOF'
+package app.m12cleaner
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.AppOpsManager
+import android.app.usage.StorageStatsManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Process
+import android.os.StatFs
+import android.os.storage.StorageManager
+import android.provider.Settings
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
+
+private const val LARGE_MIN = 50L * 1024 * 1024
+private const val DUP_MIN = 50L * 1024
+private val TEMP_EXT = setOf("tmp", "temp", "log", "chk", "dmp", "cache")
+
+private fun fmt(b: Long): String = when {
+    b >= 1073741824L -> "%.2f ГБ".format(b / 1073741824.0)
+    b >= 1048576L -> "%.1f МБ".format(b / 1048576.0)
+    b >= 1024L -> "${b / 1024} КБ"
+    else -> "$b Б"
+}
+
+class MainActivity : Activity() {
+    private class Hit(val file: File, val size: Long)
+
+    private class ScanData {
+        val temp = ArrayList<Hit>()
+        val apks = ArrayList<Hit>()
+        val emptyDirs = ArrayList<File>()
+        val large = ArrayList<Hit>()
+        val bySize = HashMap<Long, ArrayList<File>>()
+        val dups = ArrayList<Hit>()
+        var dupGroups = 0
+        var files = 0
+    }
+
+    private lateinit var storageText: TextView
+    private lateinit var storageBar: ProgressBar
+    private lateinit var statusText: TextView
+    private lateinit var resultBox: LinearLayout
+    private var busy = false
+    private val rootPath: String = Environment.getExternalStorageDirectory().absolutePath
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+        fun button(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
+
+        root.addView(TextView(this).apply { text = "Очистка памяти"; textSize = 22f })
+        storageText = TextView(this).apply { setPadding(0, pad / 2, 0, pad / 4) }
+        root.addView(storageText)
+        storageBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        root.addView(storageBar)
+
+        root.addView(button("Найти мусор, большие файлы и дубликаты") { startScan() })
+        root.addView(button("Кэш приложений (по размеру)") { showCacheApps() })
+        root.addView(button("Настройки памяти Android") { openStorageSettings() })
+
+        statusText = TextView(this).apply {
+            setPadding(0, pad / 2, 0, pad / 2)
+            text = "Приложение удаляет файлы безвозвратно. Перед удалением всегда будет подтверждение."
+        }
+        root.addView(statusText)
+        resultBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(resultBox)
+
+        setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshStorage()
+    }
+
+    private fun ui(f: () -> Unit) = runOnUiThread { f() }
+
+    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+    private fun refreshStorage() {
+        val st = StatFs(Environment.getDataDirectory().path)
+        val total = st.blockCountLong * st.blockSizeLong
+        val free = st.availableBytesLong
+        val used = total - free
+        storageText.text = "Занято ${fmt(used)} из ${fmt(total)}, свободно ${fmt(free)}"
+        storageBar.progress = if (total > 0) (used * 100 / total).toInt() else 0
+    }
+
+    // ---------- доступ ----------
+    private fun hasFiles(): Boolean =
+        if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestFiles() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+            } catch (e: Exception) {
+                startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
+        } else {
+            requestPermissions(
+                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE), 1
+            )
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hasUsageAccess(): Boolean {
+        val ops = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+        val mode = if (Build.VERSION.SDK_INT >= 29)
+            ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+        else
+            ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    // ---------- сканирование ----------
+    private fun walk(dir: File, r: ScanData, depth: Int): Boolean {
+        val list = dir.listFiles() ?: return false
+        if (depth > 30) return false
+        var empty = true
+        for (f in list) {
+            if (f.isDirectory) {
+                if (depth == 0 && f.name == "Android") { empty = false; continue }
+                val childEmpty = walk(f, r, depth + 1)
+                if (!childEmpty) empty = false
+                else if (depth >= 1) r.emptyDirs.add(f)
+            } else {
+                empty = false
+                r.files++
+                if (r.files % 500 == 0) { val n = r.files; ui { statusText.text = "Просмотрено файлов: $n" } }
+                val len = f.length()
+                val name = f.name.lowercase()
+                val ext = name.substringAfterLast('.', "")
+                val inThumbs = dir.name == ".thumbnails"
+                if (ext in TEMP_EXT || name.startsWith(".thumbdata") || inThumbs) {
+                    r.temp.add(Hit(f, len))
+                } else if (ext == "apk") {
+                    r.apks.add(Hit(f, len))
+                }
+                if (len >= LARGE_MIN) r.large.add(Hit(f, len))
+                if (len >= DUP_MIN && !inThumbs) r.bySize.getOrPut(len) { ArrayList() }.add(f)
+            }
+        }
+        return empty
+    }
+
+    private fun md5(f: File): String? {
+        return try {
+            val md = MessageDigest.getInstance("MD5")
+            FileInputStream(f).use { ins ->
+                val buf = ByteArray(65536)
+                while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun startScan() {
+        if (busy) return
+        if (!hasFiles()) {
+            toast("Нужен доступ ко всем файлам. Включи переключатель и вернись в приложение.")
+            requestFiles()
+            return
+        }
+        busy = true
+        resultBox.removeAllViews()
+        statusText.text = "Сканирую…"
+        Thread {
+            val r = ScanData()
+            try {
+                walk(Environment.getExternalStorageDirectory(), r, 0)
+                val groups = r.bySize.filter { it.value.size >= 2 }
+                val total = groups.values.sumOf { it.size }
+                var done = 0
+                for ((size, list) in groups) {
+                    val byHash = HashMap<String, ArrayList<File>>()
+                    for (f in list) {
+                        val h = md5(f)
+                        done++
+                        if (done % 20 == 0) { val d = done; ui { statusText.text = "Дубликаты: проверено $d из $total" } }
+                        if (h != null) byHash.getOrPut(h) { ArrayList() }.add(f)
+                    }
+                    for (g in byHash.values) {
+                        if (g.size >= 2) {
+                            g.sortBy { it.lastModified() }
+                            r.dupGroups++
+                            for (i in 1 until g.size) r.dups.add(Hit(g[i], size))
+                        }
+                    }
+                }
+                ui { statusText.text = "Готово. Просмотрено файлов: ${r.files}"; showResults(r) }
+            } catch (e: Exception) {
+                ui { statusText.text = "Ошибка: ${e.message}" }
+            } finally {
+                busy = false
+            }
+        }.start()
+    }
+
+    private fun showResults(r: ScanData) {
+        resultBox.removeAllViews()
+        val tempSize = r.temp.sumOf { it.size }
+        val apkSize = r.apks.sumOf { it.size }
+        val cbTemp = CheckBox(this).apply {
+            text = "Временные файлы и миниатюры (tmp, log, chk, dmp, cache, .thumbnails): ${r.temp.size} шт., ${fmt(tempSize)}"
+            isChecked = true
+        }
+        val cbEmpty = CheckBox(this).apply { text = "Пустые папки: ${r.emptyDirs.size}"; isChecked = true }
+        val cbApk = CheckBox(this).apply { text = "Установочные файлы APK: ${r.apks.size} шт., ${fmt(apkSize)}" }
+        resultBox.addView(cbTemp)
+        resultBox.addView(cbEmpty)
+        resultBox.addView(cbApk)
+        resultBox.addView(Button(this).apply {
+            text = "Очистить отмеченное"
+            setOnClickListener {
+                val files = ArrayList<File>()
+                var bytes = 0L
+                if (cbTemp.isChecked) r.temp.forEach { files.add(it.file); bytes += it.size }
+                if (cbApk.isChecked) r.apks.forEach { files.add(it.file); bytes += it.size }
+                val dirs = if (cbEmpty.isChecked) ArrayList(r.emptyDirs) else ArrayList<File>()
+                confirmDelete(files, dirs, bytes)
+            }
+        })
+        val largeSize = r.large.sumOf { it.size }
+        resultBox.addView(Button(this).apply {
+            text = "Большие файлы (от 50 МБ): ${r.large.size} шт., ${fmt(largeSize)}"
+            setOnClickListener { pickAndDelete("Большие файлы", r.large.sortedByDescending { it.size }.take(200)) }
+        })
+        val dupSize = r.dups.sumOf { it.size }
+        resultBox.addView(Button(this).apply {
+            text = "Дубликаты: ${r.dupGroups} групп, лишних копий ${r.dups.size} (${fmt(dupSize)})"
+            setOnClickListener { pickAndDelete("Лишние копии (оригинал — самый старый — не показан)", r.dups.sortedByDescending { it.size }.take(200)) }
+        })
+    }
+
+    private fun pickAndDelete(title: String, hits: List<Hit>) {
+        if (hits.isEmpty()) { toast("Список пуст"); return }
+        val labels = hits.map { "${fmt(it.size)}  ${it.file.absolutePath.removePrefix(rootPath)}" }.toTypedArray()
+        val checked = BooleanArray(hits.size)
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setMultiChoiceItems(labels, checked) { _, i, c -> checked[i] = c }
+            .setPositiveButton("Удалить выбранные") { _, _ ->
+                val sel = hits.filterIndexed { i, _ -> checked[i] }
+                confirmDelete(sel.map { it.file }, emptyList(), sel.sumOf { it.size })
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun confirmDelete(files: List<File>, dirs: List<File>, bytes: Long) {
+        if (files.isEmpty() && dirs.isEmpty()) { toast("Ничего не выбрано"); return }
+        AlertDialog.Builder(this)
+            .setTitle("Удалить безвозвратно?")
+            .setMessage("Файлов: ${files.size}, папок: ${dirs.size}\nОсвободится примерно ${fmt(bytes)}.\nОтменить удаление нельзя.")
+            .setPositiveButton("Удалить") { _, _ -> deleteNow(files, dirs) }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun deleteNow(files: List<File>, dirs: List<File>) {
+        if (busy) return
+        busy = true
+        statusText.text = "Удаляю…"
+        Thread {
+            var freed = 0L
+            var ok = 0
+            var fail = 0
+            val removed = ArrayList<String>()
+            for (f in files) {
+                val len = f.length()
+                if (f.delete()) { freed += len; ok++; removed.add(f.absolutePath) } else fail++
+            }
+            var okDirs = 0
+            for (d in dirs.sortedByDescending { it.absolutePath.length }) {
+                if (d.delete()) okDirs++
+            }
+            try {
+                if (removed.isNotEmpty()) MediaScannerConnection.scanFile(this, removed.toTypedArray(), null, null)
+            } catch (e: Exception) { }
+            ui {
+                statusText.text = "Удалено файлов: $ok, папок: $okDirs, освобождено ${fmt(freed)}" +
+                    (if (fail > 0) ". Не удалось удалить: $fail" else "") + ". Нажми «Найти мусор» ещё раз, чтобы обновить список."
+                resultBox.removeAllViews()
+                refreshStorage()
+            }
+            busy = false
+        }.start()
+    }
+
+    // ---------- кэш приложений ----------
+    @Suppress("DEPRECATION")
+    private fun showCacheApps() {
+        if (!hasUsageAccess()) {
+            AlertDialog.Builder(this)
+                .setTitle("Нужен доступ к статистике использования")
+                .setMessage("Включи переключатель для этого приложения на следующем экране, вернись и нажми кнопку ещё раз.")
+                .setPositiveButton("Открыть настройки") { _, _ ->
+                    try { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) } catch (e: Exception) { toast("Не удалось открыть настройки") }
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+            return
+        }
+        if (busy) return
+        busy = true
+        statusText.text = "Считаю кэш приложений…"
+        Thread {
+            val rows = ArrayList<Triple<String, String, Long>>()
+            try {
+                val sm = getSystemService(Context.STORAGE_STATS_SERVICE) as StorageStatsManager
+                val pm = packageManager
+                for (ai in pm.getInstalledApplications(0)) {
+                    try {
+                        val st = sm.queryStatsForPackage(StorageManager.UUID_DEFAULT, ai.packageName, Process.myUserHandle())
+                        if (st.cacheBytes > 0) rows.add(Triple(pm.getApplicationLabel(ai).toString(), ai.packageName, st.cacheBytes))
+                    } catch (e: Exception) { }
+                }
+            } catch (e: Exception) {
+                ui { statusText.text = "Ошибка: ${e.message}" }
+            }
+            rows.sortByDescending { it.third }
+            val top = rows.take(40)
+            val sum = rows.sumOf { it.third }
+            ui {
+                busy = false
+                statusText.text = "Кэш всех приложений: ${fmt(sum)}"
+                if (top.isEmpty()) {
+                    toast("Данных нет")
+                } else {
+                    val labels = top.map { "${fmt(it.third)}  ${it.first}" }.toTypedArray()
+                    AlertDialog.Builder(this)
+                        .setTitle("Кэш: ${fmt(sum)}. Нажми на приложение → «Память» → «Очистить кэш»")
+                        .setItems(labels) { _, i ->
+                            try {
+                                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${top[i].second}")))
+                            } catch (e: Exception) { toast("Не удалось открыть") }
+                        }
+                        .setNegativeButton("Закрыть", null)
+                        .show()
+                }
+            }
+        }.start()
+    }
+
+    private fun openStorageSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS))
+        } catch (e: Exception) {
+            try { startActivity(Intent(Settings.ACTION_SETTINGS)) } catch (e2: Exception) { toast("Не удалось открыть настройки") }
+        }
+    }
+}
+EOF
+
+python3 - <<'EOF'
+import os,yaml
+os.chdir('/home/claude/Cleaner')
+files=[]
+for root,_,fs in os.walk('.'):
+    for f in fs: files.append(os.path.join(root,f)[2:])
+files.sort()
+body=[]
+for p in files:
+    d=os.path.dirname(p)
+    if d: body.append(f'mkdir -p "{d}"')
+    body.append(f"cat > \"{p}\" <<'__END_OF_FILE__'")
+    body.append(open(p,encoding='utf-8').read().rstrip('\n'))
+    body.append('__END_OF_FILE__')
+ind=' '*10
+yml='''name: Build APK
 
 on:
   push:
@@ -19,686 +493,28 @@ jobs:
       - name: Write project files
         run: |
           mkdir proj && cd proj
-          mkdir -p "app"
-          cat > "app/build.gradle.kts" <<'__END_OF_FILE__'
-          plugins {
-              id("com.android.application")
-              id("org.jetbrains.kotlin.android")
-          }
-
-          android {
-              namespace = "app.mibrodial"
-              compileSdk = 34
-
-              defaultConfig {
-                  applicationId = "app.mibrodial"
-                  minSdk = 26
-                  targetSdk = 34
-                  versionCode = 1
-                  versionName = "0.1"
-              }
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-              kotlinOptions { jvmTarget = "17" }
-          }
-          __END_OF_FILE__
-          mkdir -p "app/src/main"
-          cat > "app/src/main/AndroidManifest.xml" <<'__END_OF_FILE__'
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
-              <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
-
-              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
-              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
-              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
-              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
-              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-
-              <application
-                  android:allowBackup="false"
-                  android:label="Mibro Dial"
-                  android:theme="@android:style/Theme.Material.Light">
-                  <activity android:name=".MainActivity" android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-              </application>
-          </manifest>
-          __END_OF_FILE__
-          mkdir -p "app/src/main/java/app/mibrodial"
-          cat > "app/src/main/java/app/mibrodial/Btsnoop.kt" <<'__END_OF_FILE__'
-          package app.mibrodial
-
-          import java.io.ByteArrayOutputStream
-
-          /** Разбор btsnoop_hci.log (HCI H4) и вытаскивание кадров 0x88 из ATT-записей/уведомлений. */
-          object Btsnoop {
-              class Rec(val fromPhone: Boolean, val frame: ByteArray)
-              class Info(val handshake: List<ByteArray>, val apply: ByteArray?)
-
-              private class Frag(val cid: Int, val cl: Int, val buf: ByteArrayOutputStream)
-
-              private fun be32(d: ByteArray, o: Int): Int =
-                  ((d[o].toInt() and 0xFF) shl 24) or ((d[o + 1].toInt() and 0xFF) shl 16) or
-                      ((d[o + 2].toInt() and 0xFF) shl 8) or (d[o + 3].toInt() and 0xFF)
-
-              private fun le16(d: ByteArray, o: Int): Int =
-                  (d[o].toInt() and 0xFF) or ((d[o + 1].toInt() and 0xFF) shl 8)
-
-              fun parse(d: ByteArray): List<Rec> {
-                  val out = ArrayList<Rec>()
-                  if (d.size < 16 || String(d, 0, 7, Charsets.US_ASCII) != "btsnoop") return out
-                  var off = 16
-                  val frag = HashMap<Int, Frag>()
-                  while (off + 24 <= d.size) {
-                      val incl = be32(d, off + 4)
-                      val flags = be32(d, off + 8)
-                      off += 24
-                      if (incl < 0 || off + incl > d.size) break
-                      val p = d.copyOfRange(off, off + incl)
-                      off += incl
-                      if (p.size < 5 || p[0].toInt() != 2) continue
-                      val h = le16(p, 1)
-                      val handle = h and 0xFFF
-                      val pb = (h shr 12) and 3
-                      val l = le16(p, 3)
-                      val data = p.copyOfRange(5, minOf(5 + l, p.size))
-                      if (pb == 0 || pb == 2) {
-                          if (data.size < 4) continue
-                          val buf = ByteArrayOutputStream()
-                          buf.write(data, 4, data.size - 4)
-                          frag[handle] = Frag(le16(data, 2), le16(data, 0), buf)
-                      } else {
-                          val f = frag[handle] ?: continue
-                          f.buf.write(data, 0, data.size)
-                      }
-                      val f = frag[handle] ?: continue
-                      val pl = f.buf.toByteArray()
-                      if (f.cid == 4 && f.cl >= 4 && pl.size >= f.cl) {
-                          val op = pl[0].toInt() and 0xFF
-                          if ((op == 0x52 || op == 0x1B) && pl[3] == 0x88.toByte()) {
-                              out.add(Rec((flags and 1) == 0, pl.copyOfRange(3, f.cl)))
-                          }
-                      }
-                  }
-                  return out
-              }
-
-              /** Команды рукопожатия до первой передачи файла + параметры команды 0x11. */
-              fun extract(d: ByteArray): Info {
-                  val recs = parse(d)
-                  val hs = ArrayList<ByteArray>()
-                  var stop = false
-                  var apply: ByteArray? = null
-                  for (r in recs) {
-                      val v = r.frame
-                      if (!r.fromPhone || v.size < 4 || v[1].toInt() != Proto.FRAME_CMD) continue
-                      val cmd = Proto.cmdOf(v)
-                      if (cmd == Proto.CMD_FILE_APPLY && apply == null) apply = v.copyOfRange(4, v.size)
-                      if (cmd == Proto.CMD_FILE_START) stop = true
-                      if (!stop && cmd != Proto.CMD_HISTORY) hs.add(v)
-                  }
-                  return Info(hs, apply)
-              }
-          }
-          __END_OF_FILE__
-          mkdir -p "app/src/main/java/app/mibrodial"
-          cat > "app/src/main/java/app/mibrodial/MainActivity.kt" <<'__END_OF_FILE__'
-          package app.mibrodial
-
-          import android.Manifest
-          import android.annotation.SuppressLint
-          import android.app.Activity
-          import android.app.AlertDialog
-          import android.bluetooth.BluetoothManager
-          import android.bluetooth.le.ScanCallback
-          import android.bluetooth.le.ScanResult
-          import android.content.Intent
-          import android.content.SharedPreferences
-          import android.content.pm.PackageManager
-          import android.graphics.Typeface
-          import android.net.Uri
-          import android.os.Build
-          import android.os.Bundle
-          import android.os.Handler
-          import android.os.Looper
-          import android.view.WindowManager
-          import android.widget.Button
-          import android.widget.LinearLayout
-          import android.widget.ProgressBar
-          import android.widget.ScrollView
-          import android.widget.TextView
-          import android.widget.Toast
-
-          @SuppressLint("MissingPermission")
-          class MainActivity : Activity() {
-              private lateinit var prefs: SharedPreferences
-              private lateinit var logStatus: TextView
-              private lateinit var dialStatus: TextView
-              private lateinit var devStatus: TextView
-              private lateinit var logView: TextView
-              private lateinit var bar: ProgressBar
-
-              private var handshake: List<ByteArray> = emptyList()
-              private var applyPayload: ByteArray? = null
-              private var dial: ByteArray? = null
-              private var devAddr: String? = null
-              private var uploading = false
-              private var pending: (() -> Unit)? = null
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  prefs = getSharedPreferences("cfg", MODE_PRIVATE)
-                  val hs = prefs.getString("hs", "") ?: ""
-                  handshake = if (hs.isEmpty()) emptyList() else hs.split(";").map { it.unhex() }
-                  applyPayload = prefs.getString("apply", null)?.takeIf { it.isNotEmpty() }?.unhex()
-                  devAddr = prefs.getString("addr", null)
-
-                  val pad = (16 * resources.displayMetrics.density).toInt()
-                  val root = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(pad, pad, pad, pad)
-                  }
-                  fun label(t: String) = TextView(this).apply { text = t; setPadding(0, 0, 0, pad / 2) }
-                  fun button(t: String, f: () -> Unit) = Button(this).apply { text = t; setOnClickListener { f() } }
-
-                  root.addView(label("Неофициальный загрузчик циферблатов для часов Mibro. Перед использованием полностью закрой Mibro Fit и выключи Bluetooth-связь часов с ним."))
-
-                  root.addView(button("1. Выбрать btsnoop_hci.log") { pickFile(1) })
-                  logStatus = label(if (handshake.isEmpty()) "лог не выбран" else "рукопожатие сохранено: ${handshake.size} кадров")
-                  root.addView(logStatus)
-
-                  root.addView(button("2. Выбрать файл циферблата") { pickFile(2) })
-                  dialStatus = label("файл не выбран")
-                  root.addView(dialStatus)
-
-                  root.addView(button("3. Найти часы") { scan() })
-                  devStatus = label(devAddr?.let { "часы: $it" } ?: "часы не выбраны")
-                  root.addView(devStatus)
-
-                  root.addView(button("4. Загрузить циферблат") { startUpload() })
-                  bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
-                  root.addView(bar)
-                  logView = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 11f }
-                  root.addView(logView)
-
-                  setContentView(ScrollView(this).apply { addView(root) })
-              }
-
-              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
-
-              private fun addLog(s: String) = runOnUiThread { logView.append(s + "\n") }
-
-              private fun setProgress(p: Int) = runOnUiThread { bar.progress = p }
-
-              private fun pickFile(code: Int) {
-                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                      addCategory(Intent.CATEGORY_OPENABLE)
-                      type = "*/*"
-                  }
-                  startActivityForResult(i, code)
-              }
-
-              @Deprecated("Deprecated in Java")
-              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-                  super.onActivityResult(requestCode, resultCode, data)
-                  val uri: Uri = data?.data ?: return
-                  if (resultCode != RESULT_OK) return
-                  Thread {
-                      val bytes = try {
-                          contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                      } catch (e: Exception) { null }
-                      runOnUiThread {
-                          if (bytes == null) { toast("Не удалось прочитать файл"); return@runOnUiThread }
-                          if (requestCode == 1) {
-                              val info = Btsnoop.extract(bytes)
-                              if (info.handshake.isEmpty()) {
-                                  toast("В логе не нашлось команд часов Mibro")
-                              } else {
-                                  handshake = info.handshake
-                                  applyPayload = info.apply
-                                  prefs.edit()
-                                      .putString("hs", info.handshake.joinToString(";") { it.hex() })
-                                      .putString("apply", info.apply?.hex() ?: "")
-                                      .apply()
-                                  logStatus.text = "рукопожатие сохранено: ${info.handshake.size} кадров"
-                              }
-                          } else {
-                              dial = bytes
-                              dialStatus.text = "файл: ${bytes.size} байт, crc16=%04x".format(Proto.crc16(bytes))
-                          }
-                      }
-                  }.start()
-              }
-
-              private fun needPerms(): Array<String> =
-                  if (Build.VERSION.SDK_INT >= 31) arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-                  else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
-
-              private fun withPerms(action: () -> Unit) {
-                  if (needPerms().all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
-                      action()
-                  } else {
-                      pending = action
-                      requestPermissions(needPerms(), 10)
-                  }
-              }
-
-              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-                  if (requestCode == 10 && grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
-                      pending?.invoke()
-                  } else {
-                      toast("Без разрешений Bluetooth приложение не работает")
-                  }
-                  pending = null
-              }
-
-              private fun adapter() = (getSystemService(BLUETOOTH_SERVICE) as BluetoothManager).adapter
-
-              private fun scan() = withPerms scanLabel@{
-                  val ad = adapter()
-                  if (ad == null || !ad.isEnabled) { toast("Включи Bluetooth"); return@scanLabel }
-                  val scanner = ad.bluetoothLeScanner ?: run { toast("Сканер недоступен"); return@scanLabel }
-                  val found = LinkedHashMap<String, Pair<String, Int>>()
-                  val cb = object : ScanCallback() {
-                      override fun onScanResult(callbackType: Int, result: ScanResult) {
-                          val name = result.scanRecord?.deviceName ?: result.device.name ?: "?"
-                          found[result.device.address] = Pair(name, result.rssi)
-                      }
-                  }
-                  scanner.startScan(cb)
-                  devStatus.text = "сканирую 8 секунд…"
-                  Handler(Looper.getMainLooper()).postDelayed({
-                      scanner.stopScan(cb)
-                      showDevices(found)
-                  }, 8000)
-              }
-
-              private fun showDevices(found: Map<String, Pair<String, Int>>) {
-                  if (found.isEmpty()) { devStatus.text = "ничего не найдено"; return }
-                  val list = found.entries.sortedWith(
-                      compareByDescending<Map.Entry<String, Pair<String, Int>>> { it.value.first.contains("mibro", true) }
-                          .thenByDescending { it.value.second }
-                  )
-                  val labels = list.map { "${it.value.first}  (${it.key}, ${it.value.second} dBm)" }.toTypedArray()
-                  AlertDialog.Builder(this)
-                      .setTitle("Выбери часы")
-                      .setItems(labels) { _, i ->
-                          devAddr = list[i].key
-                          prefs.edit().putString("addr", devAddr).apply()
-                          devStatus.text = "часы: ${list[i].value.first} ${list[i].key}"
-                      }
-                      .show()
-                  devStatus.text = devAddr?.let { "часы: $it" } ?: "часы не выбраны"
-              }
-
-              private fun startUpload() {
-                  val d = dial ?: run { toast("Выбери файл циферблата"); return }
-                  val addr = devAddr ?: run { toast("Найди часы"); return }
-                  if (uploading) return
-                  withPerms upload@{
-                      val ad = adapter()
-                      if (ad == null || !ad.isEnabled) { toast("Включи Bluetooth"); return@upload }
-                      val dev = ad.getRemoteDevice(addr)
-                      uploading = true
-                      window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                      bar.progress = 0
-                      logView.text = ""
-                      val hs = handshake
-                      val ap = applyPayload
-                      Thread {
-                          val ok = try {
-                              WatchUploader(this, dev, hs, ap, d, { addLog(it) }, { setProgress(it) }).run()
-                          } catch (e: Exception) {
-                              addLog("Ошибка: ${e.message}")
-                              false
-                          }
-                          runOnUiThread {
-                              uploading = false
-                              window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                              addLog(if (ok) "Готово." else "Не удалось.")
-                          }
-                      }.start()
-                  }
-              }
-          }
-          __END_OF_FILE__
-          mkdir -p "app/src/main/java/app/mibrodial"
-          cat > "app/src/main/java/app/mibrodial/Proto.kt" <<'__END_OF_FILE__'
-          package app.mibrodial
-
-          import java.nio.ByteBuffer
-          import java.nio.ByteOrder
-
-          /** Кадры протокола часов Mibro (SiFli), восстановленные из btsnoop-лога. */
-          object Proto {
-              const val CMD_TIME = 0x02
-              const val CMD_FILE_APPLY = 0x11
-              const val CMD_FILE_START = 0x14
-              const val CMD_FILE_START_ACK = 0x15
-              const val CMD_HISTORY = 0x25
-              const val FRAME_CMD = 0x01
-              const val FRAME_DATA = 0x05
-              const val CHUNK = 240
-
-              /** CRC16-CCITT-FALSE: poly 0x1021, init 0xFFFF. */
-              fun crc16(data: ByteArray): Int {
-                  var crc = 0xFFFF
-                  for (b in data) {
-                      crc = crc xor ((b.toInt() and 0xFF) shl 8)
-                      repeat(8) {
-                          crc = if ((crc and 0x8000) != 0) ((crc shl 1) xor 0x1021) and 0xFFFF else (crc shl 1) and 0xFFFF
-                      }
-                  }
-                  return crc
-              }
-
-              private fun le(size: Int): ByteBuffer = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
-
-              fun cmdFrame(cmd: Int, payload: ByteArray = ByteArray(0)): ByteArray {
-                  val bb = le(4 + payload.size)
-                  bb.put(0x88.toByte())
-                  bb.put(FRAME_CMD.toByte())
-                  bb.putShort(cmd.toShort())
-                  bb.put(payload)
-                  return bb.array()
-              }
-
-              fun dataFrame(fid: ByteArray, offset: Int, chunk: ByteArray): ByteArray {
-                  val bb = le(11 + chunk.size)
-                  bb.put(0x88.toByte())
-                  bb.put(FRAME_DATA.toByte())
-                  bb.put(fid)
-                  bb.putInt(offset)
-                  bb.put(chunk.size.toByte())
-                  bb.put(chunk)
-                  return bb.array()
-              }
-
-              fun startFrame(fid: ByteArray, blob: ByteArray): ByteArray {
-                  val p = le(11)
-                  p.put(fid)
-                  p.putInt(blob.size)
-                  p.putShort(crc16(blob).toShort())
-                  p.put(0.toByte())
-                  return cmdFrame(CMD_FILE_START, p.array())
-              }
-
-              fun splitChunks(fid: ByteArray, blob: ByteArray, chunk: Int): List<ByteArray> {
-                  val out = ArrayList<ByteArray>()
-                  var o = 0
-                  while (o < blob.size) {
-                      val end = minOf(o + chunk, blob.size)
-                      out.add(dataFrame(fid, o, blob.copyOfRange(o, end)))
-                      o = end
-                  }
-                  return out
-              }
-
-              fun cmdOf(frame: ByteArray): Int =
-                  if (frame.size < 4) -1 else (frame[2].toInt() and 0xFF) or ((frame[3].toInt() and 0xFF) shl 8)
-
-              fun isCmdFrame(frame: ByteArray): Boolean =
-                  frame.size >= 4 && frame[0] == 0x88.toByte() && frame[1].toInt() == FRAME_CMD
-          }
-
-          fun ByteArray.hex(): String = joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-
-          fun String.unhex(): ByteArray {
-              val s = trim()
-              return ByteArray(s.length / 2) { i -> s.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
-          }
-          __END_OF_FILE__
-          mkdir -p "app/src/main/java/app/mibrodial"
-          cat > "app/src/main/java/app/mibrodial/WatchUploader.kt" <<'__END_OF_FILE__'
-          package app.mibrodial
-
-          import android.annotation.SuppressLint
-          import android.bluetooth.BluetoothDevice
-          import android.bluetooth.BluetoothGatt
-          import android.bluetooth.BluetoothGattCallback
-          import android.bluetooth.BluetoothGattCharacteristic
-          import android.bluetooth.BluetoothGattDescriptor
-          import android.bluetooth.BluetoothProfile
-          import android.bluetooth.BluetoothStatusCodes
-          import android.content.Context
-          import android.os.Build
-          import java.nio.ByteBuffer
-          import java.nio.ByteOrder
-          import java.util.UUID
-          import java.util.concurrent.CountDownLatch
-          import java.util.concurrent.LinkedBlockingQueue
-          import java.util.concurrent.Semaphore
-          import java.util.concurrent.TimeUnit
-
-          /** Подключение к часам и загрузка файла циферблата. Выполняется в фоновом потоке. */
-          @SuppressLint("MissingPermission")
-          class WatchUploader(
-              private val ctx: Context,
-              private val device: BluetoothDevice,
-              private val handshake: List<ByteArray>,
-              private val apply: ByteArray?,
-              private val blob: ByteArray,
-              private val log: (String) -> Unit,
-              private val progress: (Int) -> Unit,
-          ) {
-              companion object {
-                  val SVC: UUID = UUID.fromString("00001912-0000-1000-8000-00805f9b34fb")
-                  val WR: UUID = UUID.fromString("00002cb1-0000-1000-8000-00805f9b34fb")
-                  val NTF: UUID = UUID.fromString("00002cb0-0000-1000-8000-00805f9b34fb")
-                  val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-              }
-
-              private class Fail(msg: String) : Exception(msg)
-
-              private var gatt: BluetoothGatt? = null
-              private var wr: BluetoothGattCharacteristic? = null
-              private val connectedLatch = CountDownLatch(1)
-              private val servicesLatch = CountDownLatch(1)
-              private val mtuLatch = CountDownLatch(1)
-              private val descLatch = CountDownLatch(1)
-              private val writeSem = Semaphore(0)
-              private val notif = LinkedBlockingQueue<ByteArray>()
-              @Volatile private var mtu = 23
-              @Volatile private var dead = false
-
-              private val cb = object : BluetoothGattCallback() {
-                  override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-                      if (newState == BluetoothProfile.STATE_CONNECTED) {
-                          connectedLatch.countDown()
-                      } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                          dead = true
-                          log("Соединение закрыто (status=$status)")
-                          connectedLatch.countDown(); servicesLatch.countDown()
-                          mtuLatch.countDown(); descLatch.countDown(); writeSem.release()
-                      }
-                  }
-
-                  override fun onServicesDiscovered(g: BluetoothGatt, status: Int) { servicesLatch.countDown() }
-
-                  override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, status: Int) {
-                      if (status == BluetoothGatt.GATT_SUCCESS) mtu = newMtu
-                      mtuLatch.countDown()
-                  }
-
-                  override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
-                      descLatch.countDown()
-                  }
-
-                  override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-                      writeSem.release()
-                  }
-
-                  override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
-                      handleNotify(value)
-                  }
-
-                  @Deprecated("Deprecated in Java")
-                  override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-                      handleNotify(c.value ?: return)
-                  }
-              }
-
-              private fun handleNotify(v: ByteArray) {
-                  log("  <- " + v.copyOf(minOf(v.size, 24)).hex() + if (v.size > 24) "…" else "")
-                  notif.offer(v)
-              }
-
-              private fun waitFor(ms: Long, pred: (ByteArray) -> Boolean): ByteArray? {
-                  val end = System.currentTimeMillis() + ms
-                  while (!dead) {
-                      val left = end - System.currentTimeMillis()
-                      if (left <= 0) return null
-                      val v = notif.poll(left, TimeUnit.MILLISECONDS) ?: return null
-                      if (pred(v)) return v
-                  }
-                  return null
-              }
-
-              @Suppress("DEPRECATION")
-              private fun write(frame: ByteArray) {
-                  for (attempt in 0 until 10) {
-                      if (dead) throw Fail("Соединение потеряно")
-                      writeSem.drainPermits()
-                      val g = gatt ?: throw Fail("Нет соединения")
-                      val c = wr ?: throw Fail("Нет характеристики записи")
-                      val ok = if (Build.VERSION.SDK_INT >= 33) {
-                          g.writeCharacteristic(c, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
-                              BluetoothStatusCodes.SUCCESS
-                      } else {
-                          run {
-                              c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
-                              c.value = frame
-                              g.writeCharacteristic(c)
-                          }
-                      }
-                      if (ok) {
-                          if (!writeSem.tryAcquire(5, TimeUnit.SECONDS)) throw Fail("Таймаут записи")
-                          return
-                      }
-                      Thread.sleep(30)
-                  }
-                  throw Fail("Не удалось отправить пакет")
-              }
-
-              private fun nowLe(): ByteArray =
-                  ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt((System.currentTimeMillis() / 1000).toInt()).array()
-
-              /** true — файл отправлен (подтверждение часов смотри в логе). */
-              @Suppress("DEPRECATION")
-              fun run(): Boolean {
-                  try {
-                      log("Подключаюсь к ${device.address}…")
-                      val g = if (Build.VERSION.SDK_INT >= 23)
-                          device.connectGatt(ctx, false, cb, BluetoothDevice.TRANSPORT_LE)
-                      else device.connectGatt(ctx, false, cb)
-                      gatt = g
-                      if (!connectedLatch.await(20, TimeUnit.SECONDS) || dead) throw Fail("Не удалось подключиться. Закрыт ли Mibro Fit?")
-                      Thread.sleep(600)
-                      g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
-                      g.discoverServices()
-                      if (!servicesLatch.await(15, TimeUnit.SECONDS) || dead) throw Fail("Сервисы не найдены")
-                      g.requestMtu(255)
-                      mtuLatch.await(5, TimeUnit.SECONDS)
-                      if (dead) throw Fail("Соединение потеряно")
-                      val svc = g.getService(SVC) ?: throw Fail("Сервис 0x1912 не найден — это точно часы Mibro?")
-                      wr = svc.getCharacteristic(WR) ?: throw Fail("Нет характеристики 0x2CB1")
-                      val ntf = svc.getCharacteristic(NTF) ?: throw Fail("Нет характеристики 0x2CB0")
-                      g.setCharacteristicNotification(ntf, true)
-                      val cccd = ntf.getDescriptor(CCCD) ?: throw Fail("Нет CCCD")
-                      if (Build.VERSION.SDK_INT >= 33) {
-                          g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                      } else {
-                          run {
-                              cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                              g.writeDescriptor(cccd)
-                          }
-                      }
-                      descLatch.await(5, TimeUnit.SECONDS)
-                      val chunk = minOf(Proto.CHUNK, mtu - 3 - 11)
-                      log("MTU=$mtu, размер куска=$chunk")
-                      if (chunk < 20) throw Fail("MTU слишком маленький")
-
-                      if (handshake.isNotEmpty()) {
-                          log("Повторяю рукопожатие приложения (${handshake.size} кадров)…")
-                          for (f in handshake) {
-                              var fr = f
-                              if (Proto.cmdOf(fr) == Proto.CMD_TIME && fr.size >= 8) {
-                                  fr = Proto.cmdFrame(Proto.CMD_TIME, nowLe() + fr.copyOfRange(8, fr.size))
-                              }
-                              write(fr)
-                              Thread.sleep(if (Proto.cmdOf(fr) == 1) 400 else 150)
-                          }
-                          Thread.sleep(1000)
-                      } else {
-                          log("Лог не выбран — шлю только синхронизацию времени")
-                          write(Proto.cmdFrame(Proto.CMD_TIME, nowLe() + byteArrayOf(0, 2, 0)))
-                          Thread.sleep(150)
-                      }
-
-                      val fid = ByteArray(4).also { java.security.SecureRandom().nextBytes(it) }
-                      log("Старт: ${blob.size} байт, id=${fid.hex()}, crc16=%04x".format(Proto.crc16(blob)))
-                      notif.clear()
-                      write(Proto.startFrame(fid, blob))
-                      val ack = waitFor(8000) { Proto.isCmdFrame(it) && Proto.cmdOf(it) == Proto.CMD_FILE_START_ACK }
-                      if (ack == null) throw Fail("Часы не подтвердили старт (0x15). Нужно рукопожатие — выбери лог.")
-
-                      val frames = Proto.splitChunks(fid, blob, chunk)
-                      for ((i, f) in frames.withIndex()) {
-                          write(f)
-                          if (i % 10 == 0 || i == frames.size - 1) progress((i + 1) * 100 / frames.size)
-                      }
-                      val done = waitFor(30000) {
-                          Proto.isCmdFrame(it) && Proto.cmdOf(it) == Proto.CMD_FILE_START && it.size > 4 && it[4].toInt() == 0
-                      }
-                      log(if (done != null) "Часы подтвердили приём файла." else "Подтверждения приёма нет (часы могут ещё обрабатывать файл).")
-
-                      if (apply != null) {
-                          log("Применяю циферблат (0x11): ${apply.hex()}")
-                          write(Proto.cmdFrame(Proto.CMD_FILE_APPLY, apply))
-                          Thread.sleep(2000)
-                      }
-                      Thread.sleep(2000)
-                      return true
-                  } catch (e: Fail) {
-                      log("Ошибка: ${e.message}")
-                      return false
-                  } finally {
-                      try { gatt?.disconnect() } catch (_: Exception) {}
-                      try { gatt?.close() } catch (_: Exception) {}
-                  }
-              }
-          }
-          __END_OF_FILE__
-          cat > "build.gradle.kts" <<'__END_OF_FILE__'
-          plugins {
-              id("com.android.application") version "8.5.2" apply false
-              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
-          }
-          __END_OF_FILE__
-          cat > "gradle.properties" <<'__END_OF_FILE__'
-          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
-          android.nonTransitiveRClass=true
-          __END_OF_FILE__
-          cat > "settings.gradle.kts" <<'__END_OF_FILE__'
-          pluginManagement {
-              repositories { google(); mavenCentral(); gradlePluginPortal() }
-          }
-          dependencyResolutionManagement {
-              repositories { google(); mavenCentral() }
-          }
-          rootProject.name = "MibroDial"
-          include(":app")
-          __END_OF_FILE__
-      - name: Build debug APK
+'''
+yml+='\n'.join((ind+l if l.strip() else '') for l in '\n'.join(body).split('\n'))+'\n'
+yml+='''      - name: Build debug APK
         run: cd proj && gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: MibroDial-apk
+          name: M12Cleaner-apk
           path: proj/app/build/outputs/apk/debug/app-debug.apk
+'''
+open('/mnt/user-data/outputs/build.yml','w',encoding='utf-8').write(yml)
+y=yaml.safe_load(yml)
+run=[s for s in y['jobs']['build']['steps'] if s.get('name')=='Write project files'][0]['run']
+import subprocess,shutil
+shutil.rmtree('/tmp/yt2',ignore_errors=True); os.makedirs('/tmp/yt2')
+subprocess.run(['bash','-e','-c',run],cwd='/tmp/yt2',check=True)
+bad=0
+for p in files:
+    a=open(os.path.join('/tmp/yt2/proj',p),'rb').read().rstrip(b'\n'); b=open(p,'rb').read().rstrip(b'\n')
+    if a!=b: bad+=1; print('DIFF',p)
+print('yaml ok',len(yml),'bytes; diffs',bad)
+EOF
+cd /home/claude/Cleaner/app/src/main/java/app/m12cleaner && python3 -c "
+s=open('MainActivity.kt').read()
+print({c:(s.count(c[0]),s.count(c[1])) for c in ('{}','()','[]')})"
+rm -f /mnt/user-data/outputs/mibro_dial_upload.py /mnt/user-data/outputs/dial_sample.bin; ls /mnt/user-data/outputs
